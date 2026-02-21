@@ -500,7 +500,7 @@ class BlackMarble:
         gdf: gpd.GeoDataFrame,
         product_id: Product,
         date_range: datetime.date | List[datetime.date],
-        variable: Optional[str] = None,
+        variable: Optional[Union[str, List[str]]] = None,
     ) -> xr.Dataset:
         """Create a stack of nighttime lights rasters by retrieiving from `NASA Black Marble <https://blackmarble.gsfc.nasa.gov>`_ data.
 
@@ -515,8 +515,11 @@ class BlackMarble:
         date_range: datetime.date | List[datetime.date]
             Date range (single date or list of dates) for which to retrieve NASA Black Marble data.
 
-        variable: str, default = None
-            Variable for which to a GeoTIFF raster. Further information, please see the `NASA Black Marble User Guide <https://ladsweb.modaps.eosdis.nasa.gov/api/v2/content/archives/Document%20Archive/Science%20Data%20Product%20Documentation/VIIRS_Black_Marble_UG_v1.2_April_2021.pdf>`_ for `VNP46A1`, see Table 3; for `VNP46A2` see Table 6; for `VNP46A3` and `VNP46A4`, see Table 9. By default, it uses the following default variables:
+        variable: str | List[str], default = None
+            Variable (or list of variables) for which to create GeoTIFF rasters. Further information,
+            please see the `NASA Black Marble User Guide <https://ladsweb.modaps.eosdis.nasa.gov/api/v2/content/archives/Document%20Archive/Science%20Data%20Product%20Documentation/VIIRS_Black_Marble_UG_v1.2_April_2021.pdf>`_
+            for `VNP46A1`, see Table 3; for `VNP46A2` see Table 6; for `VNP46A3` and `VNP46A4`, see Table 9.
+            By default, it uses the following default variables:
 
             - For ``VNP46A1``, uses ``DNB_At_Sensor_Radiance_500m``
             - For ``VNP46A2``, uses ``Gap_Filled_DNB_BRDF-Corrected_NTL``
@@ -526,13 +529,18 @@ class BlackMarble:
         Returns
         -------
         xarray.Dataset
-            `xarray.Dataset` containing a stack of nighttime lights rasters
+            `xarray.Dataset` containing a stack of nighttime lights rasters, with one
+            data variable per requested variable.
         """
         # Ensure `date_range` is always a list, even if a single date is provided
         if not isinstance(date_range, list):
             date_range = [date_range]
+
+        # Resolve default variable and normalise to a list
         if variable is None:
-            variable = self.VARIABLE_DEFAULT[product_id]
+            variable = [self.VARIABLE_DEFAULT[product_id]]
+        elif isinstance(variable, str):
+            variable = [variable]
 
         # Normalize the date range depending on the product's temporal resolution
         match product_id:
@@ -557,12 +565,15 @@ class BlackMarble:
             skip_if_exists=self.output_skip_if_exists,
         )
 
-        # Process and combine tiles into a single dataset
-        combined = self.collate_tiles(
-            gdf=gdf, date_range=date_range, pathnames=pathnames, variable=variable
-        )
+        # Process each variable separately and merge into one Dataset
+        datasets = [
+            self.collate_tiles(
+                gdf=gdf, date_range=date_range, pathnames=pathnames, variable=var
+            )
+            for var in variable
+        ]
 
-        return combined
+        return xr.merge(datasets)
 
     def extract(
         self,
