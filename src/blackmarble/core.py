@@ -1,4 +1,5 @@
 import datetime
+import concurrent.futures
 import os
 import re
 import tempfile
@@ -294,46 +295,65 @@ class BlackMarble:
         self,
         f: Path,
         /,
-        variable: str = None,
+        variable: Union[str, List[str]] = None,
         drop_values_by_quality_flag: List[int] = [255],
         output_directory: Path = None,
     ):
         """
-        Convert HDF5 file to GeoTIFF for a selected (or default) variable from NASA Black Marble data
+        Convert HDF5 file to a multi-band GeoTIFF, writing one band per requested variable.
 
         Parameters
         ----------
         f: Path
-            H5DF filename.
+            HDF5 filename.
 
-        variable: str, optional
-            Variable for which to create a GeoTIFF raster. If None, defaults will be used based on the product.
-                - VNP46A1: 'DNB_At_Sensor_Radiance_500m'
-                - VNP46A2: 'Gap_Filled_DNB_BRDF-Corrected_NTL'
-                - VNP46A3: 'NearNadir_Composite_Snow_Free'
-                - VNP46A4: 'NearNadir_Composite_Snow_Free'
-            Further information, please see the `NASA Black Marble User Guide <https://ladsweb.modaps.eosdis.nasa.gov/api/v2/content/archives/Document%20Archive/Science%20Data%20Product%20Documentation/VIIRS_Black_Marble_UG_v1.2_April_2021.pdf>`_ for `VNP46A1`, see Table 3; for `VNP46A2` see Table 6; for `VNP46A3` and `VNP46A4`, see Table 9.
+        variable: str | List[str], optional
+            Variable name or list of variable names to extract. If None, the product
+            default variable is used. Each variable becomes one band in the output
+            GeoTIFF. The band order matches the order of variables.
+            Further information, please see the `NASA Black Marble User Guide
+            <https://ladsweb.modaps.eosdis.nasa.gov/api/v2/content/archives/Document%20Archive/Science%20Data%20Product%20Documentation/VIIRS_Black_Marble_UG_v1.2_April_2021.pdf>`_
+            for `VNP46A1`, see Table 3; for `VNP46A2` see Table 6; for `VNP46A3`
+            and `VNP46A4`, see Table 9.
 
         drop_values_by_quality_flag: List[int], optional
-            List of the quality flag values for which to drop data values. Each pixel has a quality flag value, where low quality values can be removed. Values are set to ``NA`` for each value in the list.
+            List of quality flag values for which to drop data values. Values are set
+            to ``NaN`` for each matching flag.
 
         output_directory : Path, optional
-            Directory to save the output GeoTIFF file. If None, uses the same directory as input file.
+            Directory to save the output GeoTIFF file. If None, uses the same
+            directory as the input file.
 
         Returns
         -------
         output_path: Path
-            Path to the exported GeoTIFF raster.
+            Path to the exported (multi-band) GeoTIFF raster.
+        variables: List[str]
+            Ordered list of variable names corresponding to each band.
         """
-        output_path = Path(output_directory or f.parent, f.name).with_suffix(".tif")
         product_id = Product(f.stem.split(".")[0])
 
-        # Set variable if not provided
+        # Normalise to a list
         if variable is None:
-            variable = self.VARIABLE_DEFAULT[product_id]
+            variables = [self.VARIABLE_DEFAULT[product_id]]
+        elif isinstance(variable, str):
+            variables = [variable]
+        else:
+            variables = list(variable)
 
+        # Build a unique output name that encodes all requested variables so that
+        # cached files from single-variable runs are not accidentally reused.
+        var_tag = "_".join(variables)
+        stem = f.stem + "__" + var_tag
+        output_path = Path(output_directory or f.parent, stem).with_suffix(".tif")
+
+        # Skip re-processing if the TIFF already exists
+        if self.output_skip_if_exists and output_path.exists():
+            logger.debug(f"Skipping existing TIFF: {output_path}")
+            return output_path, variables
+
+        h5_data = None
         try:
-            # Open HDF5 file
             h5_data = h5py.File(f, "r", swmr=True)
 
             # Obtain TileID
@@ -341,45 +361,56 @@ class BlackMarble:
             h = attrs["HorizontalTileNumber"].decode("utf-8")
             v = attrs["VerticalTileNumber"].decode("utf-8")
 
-            # Get data fields and quality flags based on product type and collection
+            # Determine the data-fields group and quality-flag strategy
             match product_id:
                 case Product.VNP46A1:
-                    # VNP46A2 path depends on collection
                     data_key = self.GRID_PATH
-
                     data_fields = h5_data[data_key]
-                    dataset = data_fields[variable]
-                    qf = None  # No quality flag available
+                    get_qf = lambda var, ds: None  # noqa: E731
 
                 case Product.VNP46A2:
-                    # VNP46A2 path depends on collection
                     data_key = self.GRID_PATH
-
                     data_fields = h5_data[data_key]
-                    dataset = data_fields[variable]
-                    qf = data_fields["Mandatory_Quality_Flag"]
+                    _qf_arr = data_fields["Mandatory_Quality_Flag"][:]
+                    get_qf = lambda var, ds: _qf_arr  # noqa: E731
 
                 case Product.VNP46A3 | Product.VNP46A4:
-                    # VNP46A3/A4 always use same path
                     data_key = "HDFEOS/GRIDS/VIIRS_Grid_DNB_2d/Data Fields"
-
                     data_fields = h5_data[data_key]
-                    dataset = data_fields[variable]
-                    variable_short = re.sub("_Num|_Std", "", variable)
-                    qf_name = f"{variable_short}_Quality"
-                    qf = data_fields.get(qf_name, dataset)
 
-            # Post-processing
-            data = dataset[:]
-            data = self._remove_fill_value(data, variable)
-            data = self._mask_by_quality_flag(data, qf, drop_values_by_quality_flag)
+                    def get_qf(var, ds):
+                        qf_name = f"{re.sub('_Num|_Std', '', var)}_Quality"
+                        return data_fields.get(qf_name, ds)[:]
 
-            scale = dataset.attrs.get("scale_factor", 1)
-            offset = dataset.attrs.get("offset", 0)
-            data = scale * data + offset
+            # --- Process every variable in a single HDF5 open ---
+            bands: List[np.ndarray] = []
+            dtype = np.float32
+            shape = None
 
-            # Prepare raster and transformation
-            height, width = data.shape
+            for var in variables:
+                try:
+                    ds = data_fields[var]
+                except KeyError:
+                    available = list(data_fields.keys())
+                    raise KeyError(
+                        f"Unable to access {product_id} data. Variable '{var}' not found. "
+                        f"Available variables: {available}"
+                    )
+
+                data = ds[:].astype(np.float64)
+                data = self._remove_fill_value(data, var)
+                qf = get_qf(var, ds)
+                data = self._mask_by_quality_flag(data, qf, drop_values_by_quality_flag)
+
+                scale = ds.attrs.get("scale_factor", 1)
+                offset = ds.attrs.get("offset", 0)
+                data = scale * data + offset
+
+                if shape is None:
+                    shape = data.shape
+                bands.append(data.astype(np.float32))
+
+            height, width = shape
             transform = self._transform(f"h{h}v{v}", width, height)
 
             with rasterio.open(
@@ -388,21 +419,15 @@ class BlackMarble:
                 driver="GTiff",
                 height=height,
                 width=width,
-                count=1,
-                dtype=data.dtype,
+                count=len(bands),
+                dtype=dtype,
                 crs="EPSG:4326",
                 transform=transform,
             ) as dst:
-                dst.write(data, 1)
+                for band_idx, band_data in enumerate(bands, start=1):
+                    dst.write(band_data, band_idx)
                 dst.update_tags(**attrs)
 
-        except KeyError:
-            available_vars = (
-                list(h5_data.get(data_key, {}).keys()) if data_key in h5_data else []
-            )
-            raise KeyError(
-                f"Unable to access {product_id} data. Variable '{variable}' not found. Available variables: {available_vars}"
-            )
         except Exception as e:
             if h5_data is not None:
                 h5_data.close()
@@ -414,11 +439,12 @@ class BlackMarble:
 
             gc.collect()
 
-        return output_path
+        return output_path, variables
 
-    def collate_tiles(self, gdf, date_range, pathnames, variable):
+    def collate_tiles(self, gdf, date_range, pathnames, variable, max_workers: int = None):
         """
-        Convert HDF5 files to GeoTIFFs, load them as DataArrays, merge, clip, and combine along time.
+        Convert HDF5 files to GeoTIFFs, load them as DataArrays, merge, clip, and combine
+        along time — processing **all requested variables in a single pass** per tile.
 
         Parameters
         ----------
@@ -428,14 +454,21 @@ class BlackMarble:
             Sequence of dates to process.
         pathnames : list
             List of HDF5 file paths.
-        variable : str
-            Name of the variable to extract from the HDF5 files.
+        variable : str | List[str]
+            Variable name or list of variable names to extract from the HDF5 files.
+            All variables are extracted from each tile in a single HDF5 open.
+        max_workers : int, optional
+            Maximum number of parallel workers for date processing.
+            Defaults to ``min(32, os.cpu_count() + 4)`` (same as ThreadPoolExecutor default).
 
         Returns
         -------
         combined : xarray.Dataset
-            Dataset containing the processed variable, merged, clipped to the region of interest, and combined along the time dimension.
+            Dataset containing one data variable per requested variable, merged, clipped
+            to the region of interest, and combined along the time dimension.
         """
+        # Normalise to list
+        variables = [variable] if isinstance(variable, str) else list(variable)
 
         def pivot_paths_by_date(paths: List[Path]):
             results = {}
@@ -445,54 +478,88 @@ class BlackMarble:
             return results
 
         pivoted_paths = pivot_paths_by_date(pathnames)
-        clipped_arrays = []
 
-        for date in tqdm(
-            date_range, desc="COLLATING TILES | Processing...", unit="date"
-        ):
+        # Pre-compute geometry shapes once — avoids recomputing per date × variable
+        roi_shapes = list(gdf.geometry.apply(mapping))
+        roi_crs = gdf.crs
+
+        def _process_date(date):
+            """Process a single date: convert tiles → merge → clip. Returns {var: DataArray}."""
             h5_files = pivoted_paths.get(date)
-            data_arrays = [
-                rioxarray.open_rasterio(
-                    self._h5_to_geotiff(
-                        h5_file,
-                        variable=variable,
-                        drop_values_by_quality_flag=self.drop_values_by_quality_flag,
-                        output_directory=self.output_directory,
-                    )
+            if not h5_files:
+                logger.warning(f"No data available for date: {date}")
+                return date, None
+
+            # Convert each tile to a multi-band GeoTIFF (all variables at once)
+            tiff_results = [
+                self._h5_to_geotiff(
+                    h5_file,
+                    variable=variables,
+                    drop_values_by_quality_flag=self.drop_values_by_quality_flag,
+                    output_directory=self.output_directory,
                 )
                 for h5_file in h5_files
             ]
-            if not data_arrays:
-                logger.warning(f"No data available for date: {date}")
-                continue  # Skip dates with no data
 
-            # Merge tiles and clip to region of interest
-            merged = merge_arrays(data_arrays, nodata=np.nan)
-            clipped = merged.rio.clip(
-                gdf.geometry.apply(mapping), gdf.crs, drop=True
-            ).squeeze()
-            clipped["time"] = pd.to_datetime(date)
-            clipped_arrays.append(clipped)
+            result = {}
+            for band_idx, var in enumerate(variables, start=1):
+                per_tile_arrays = [
+                    rioxarray.open_rasterio(tiff_path).sel(band=band_idx)
+                    for tiff_path, _ in tiff_results
+                ]
+                merged = merge_arrays(per_tile_arrays, nodata=np.nan)
+                clipped = merged.rio.clip(roi_shapes, roi_crs, drop=True).squeeze()
+                clipped["time"] = pd.to_datetime(date)
+                result[var] = clipped
 
-        if not clipped_arrays:
+            return date, result
+
+        # Run dates in parallel — each date is fully independent
+        clipped_by_var: dict[str, list] = {v: [] for v in variables}
+
+        dates_to_process = [d for d in date_range if pivoted_paths.get(d)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_process_date, date): date for date in dates_to_process}
+            for future in tqdm(
+                concurrent.futures.as_completed(futures),
+                total=len(futures),
+                desc="COLLATING TILES | Processing...",
+                unit="date",
+            ):
+                _, result = future.result()
+                if result is not None:
+                    for var, da in result.items():
+                        clipped_by_var[var].append(da)
+
+        if all(len(v) == 0 for v in clipped_by_var.values()):
             raise ValueError("No data arrays were processed. Check your inputs.")
 
-        # Combine along time dimension
-        combined = (
-            xr.concat(clipped_arrays, dim="time", combine_attrs="drop_conflicts")
-            .to_dataset(name=variable, promote_attrs=True)
-            .sortby("time")
-            .drop_vars(["band", "spatial_ref"], errors="ignore")
-        )
+        # Build one Dataset per variable, then merge them all
+        datasets = []
+        for var, arrays in clipped_by_var.items():
+            if not arrays:
+                logger.warning(f"No data processed for variable '{var}', skipping.")
+                continue
 
-        # Add metadata if standard variable
-        if variable in self.VARIABLE_DEFAULT.values():
-            combined[variable].attrs = {
-                "units": "nW/cm²sr",
-                "long_name": variable,
-            }
+            ds = (
+                xr.concat(
+                    sorted(arrays, key=lambda da: da["time"].values),
+                    dim="time",
+                    combine_attrs="drop_conflicts",
+                )
+                .to_dataset(name=var, promote_attrs=True)
+                .sortby("time")
+                .drop_vars(["band", "spatial_ref"], errors="ignore")
+            )
 
-        return combined
+            if var in self.VARIABLE_DEFAULT.values():
+                ds[var].attrs = {
+                    "units": "nW/cm²sr",
+                    "long_name": var,
+                }
+            datasets.append(ds)
+
+        return xr.merge(datasets)
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     def raster(
@@ -565,15 +632,10 @@ class BlackMarble:
             skip_if_exists=self.output_skip_if_exists,
         )
 
-        # Process each variable separately and merge into one Dataset
-        datasets = [
-            self.collate_tiles(
-                gdf=gdf, date_range=date_range, pathnames=pathnames, variable=var
-            )
-            for var in variable
-        ]
-
-        return xr.merge(datasets)
+        # Process all variables in a single collation pass
+        return self.collate_tiles(
+            gdf=gdf, date_range=date_range, pathnames=pathnames, variable=variable
+        )
 
     def extract(
         self,
