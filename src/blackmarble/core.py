@@ -568,6 +568,7 @@ class BlackMarble:
         product_id: Product,
         date_range: datetime.date | List[datetime.date],
         variable: Optional[Union[str, List[str]]] = None,
+        max_workers: Optional[int] = None,
     ) -> xr.Dataset:
         """Create a stack of nighttime lights rasters by retrieiving from `NASA Black Marble <https://blackmarble.gsfc.nasa.gov>`_ data.
 
@@ -592,6 +593,10 @@ class BlackMarble:
             - For ``VNP46A2``, uses ``Gap_Filled_DNB_BRDF-Corrected_NTL``
             - For ``VNP46A3``, uses ``NearNadir_Composite_Snow_Free``.
             - For ``VNP46A4``, uses ``NearNadir_Composite_Snow_Free``.
+
+        max_workers : int, optional
+            Maximum number of parallel worker threads for date processing.
+            Defaults to ``min(32, os.cpu_count() + 4)`` (same as ``ThreadPoolExecutor`` default).
 
         Returns
         -------
@@ -634,7 +639,7 @@ class BlackMarble:
 
         # Process all variables in a single collation pass
         return self.collate_tiles(
-            gdf=gdf, date_range=date_range, pathnames=pathnames, variable=variable
+            gdf=gdf, date_range=date_range, pathnames=pathnames, variable=variable, max_workers=max_workers
         )
 
     def extract(
