@@ -41,6 +41,7 @@ dependencies = [
 	"pandas>=2,<3",
 	"pqdm>=0.2.0",
 	"pydantic>2,<3",
+	"pygadm>=0.5.3",
 	"rasterio>=1,<2",
 	"rasterstats>=0.20.0",
 	"rioxarray>=0.15.1,<0.18.0",
