@@ -398,6 +398,11 @@ class BlackMarble:
                     )
 
                 data = ds[:].astype(np.float64)
+                fill_value = dataset.attrs.get("_FillValue", None)
+            if fill_value is not None:
+                fill_value = np.asarray(fill_value).flat[0]
+                data = np.where(np.isclose(data, fill_value, equal_nan=True), np.nan, data)
+            else:
                 data = self._remove_fill_value(data, var)
                 qf = get_qf(var, ds)
                 data = self._mask_by_quality_flag(data, qf, drop_values_by_quality_flag)
